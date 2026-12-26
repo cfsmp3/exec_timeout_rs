@@ -1,0 +1,24 @@
+[package]
+name = "command_timeout_cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Run a command with a timeout that extends while it makes progress"
+repository = "https://github.com/cfsmp3/exec_timeout_rs"
+keywords = ["command", "process", "timeout", "cli"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "command-timeout"
+path = "src/main.rs"
+doc = false # Would overwrite the docs of the library
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+command_timeout = { version = "0.2.0", path = ".." }
+humantime = "2"
+tokio = { version = "1", features = ["macros", "rt", "signal"] }
+
+[dev-dependencies]
+tempfile = "3"

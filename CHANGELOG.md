@@ -14,6 +14,7 @@
 - macOS and Windows support.
 - `CommandRunner`, with an output size limit and a SIGTERM grace period.
 - `CommandOutput::truncated`.
+- `command-timeout` program, in the separate `command_timeout_cli` crate.
 
 ### Fixed
 

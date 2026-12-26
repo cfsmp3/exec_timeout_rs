@@ -124,3 +124,14 @@ async fn main() -> Result<(), CommandError> {
     Ok(())
 }
 ```
+
+## Command line
+
+The `cli` directory holds a separate crate with a `command-timeout` program:
+
+```shell
+cargo install --path cli
+command-timeout --activity 30s --max 1h -- git clone --progress https://github.com/git/git.git
+```
+
+Output is printed once the command ends. The exit code is that of the command, or 124 on timeout. A command that reads from the terminal gets stopped, because it runs in the background; redirect or pipe its input.
