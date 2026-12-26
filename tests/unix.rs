@@ -1,10 +1,17 @@
-//! End-to-end regression tests. Each one reproduces a bug found in 0.1.3.
+//! End-to-end tests against real processes.
+//!
+//! Upper bounds on durations are loose on purpose: spawning is slow on busy CI
+//! machines. They only need to tell "killed" from "ran to the end".
+#![cfg(unix)]
 
-use command_timeout::{run_command_with_timeout, CommandOutput};
+use command_timeout::{CommandError, CommandOutput, run_command_with_timeout};
+use std::io::ErrorKind;
+use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 const NO_MINIMUM: Duration = Duration::ZERO;
+const SIGKILL: i32 = 9;
 
 fn sh(script: &str) -> Command {
     let mut command = Command::new("sh");
@@ -16,6 +23,160 @@ async fn run(command: Command, min: Duration, max: Duration, activity: Duration)
     run_command_with_timeout(command, min, max, activity)
         .await
         .expect("command should run")
+}
+
+fn assert_killed(output: &CommandOutput) {
+    assert!(output.timed_out);
+    assert_eq!(output.exit_status.unwrap().signal(), Some(SIGKILL));
+}
+
+fn assert_exited(output: &CommandOutput, code: i32) {
+    assert!(!output.timed_out);
+    assert_eq!(output.exit_status.unwrap().code(), Some(code));
+}
+
+#[tokio::test]
+async fn captures_both_streams() {
+    let long = Duration::from_secs(5);
+
+    let output = run(sh("echo out; echo err >&2"), NO_MINIMUM, long, long).await;
+
+    assert_exited(&output, 0);
+    assert_eq!(output.stdout, b"out\n");
+    assert_eq!(output.stderr, b"err\n");
+}
+
+#[tokio::test]
+async fn reports_exit_code() {
+    let long = Duration::from_secs(5);
+
+    let output = run(sh("echo oops >&2; exit 55"), NO_MINIMUM, long, long).await;
+
+    assert_exited(&output, 55);
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, b"oops\n");
+}
+
+#[tokio::test]
+async fn captures_binary_output() {
+    let long = Duration::from_secs(5);
+    let mut command = Command::new("head");
+    command.args(["-c", "50", "/dev/urandom"]);
+
+    let output = run(command, NO_MINIMUM, long, long).await;
+
+    assert_exited(&output, 0);
+    assert_eq!(output.stdout.len(), 50);
+}
+
+#[tokio::test]
+async fn returns_before_minimum_if_command_exits() {
+    let min = Duration::from_secs(5);
+
+    let output = run(sh("echo done"), min, min, min).await;
+
+    assert_exited(&output, 0);
+    assert_eq!(output.stdout, b"done\n");
+    assert!(output.duration < Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn missing_program_is_a_spawn_error() {
+    let long = Duration::from_secs(5);
+    let command = Command::new("a_command_that_does_not_exist_hopefully");
+
+    let result = run_command_with_timeout(command, NO_MINIMUM, long, long).await;
+
+    match result {
+        Err(CommandError::Spawn(e)) => assert_eq!(e.kind(), ErrorKind::NotFound),
+        other => panic!("expected a spawn error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn invalid_timeouts_are_rejected() {
+    let (short, long) = (Duration::from_secs(1), Duration::from_secs(2));
+
+    let min_over_max = run_command_with_timeout(sh(":"), long, short, short).await;
+    let no_activity = run_command_with_timeout(sh(":"), short, long, Duration::ZERO).await;
+
+    assert!(matches!(min_over_max, Err(CommandError::InvalidTimeout(_))));
+    assert!(matches!(no_activity, Err(CommandError::InvalidTimeout(_))));
+}
+
+#[tokio::test]
+async fn maximum_kills_silent_command() {
+    let max = Duration::from_millis(300);
+
+    let output = run(sh("sleep 5"), NO_MINIMUM, max, Duration::from_secs(10)).await;
+
+    assert_killed(&output);
+    assert!(output.duration >= max);
+    assert!(output.duration < Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn maximum_kills_busy_command() {
+    // Bounded, so an aborted test run does not leave it spinning forever
+    let busy = sh("i=0; while [ $i -lt 20000000 ]; do i=$((i+1)); done");
+    let max = Duration::from_millis(300);
+
+    let output = run(busy, NO_MINIMUM, max, Duration::from_secs(10)).await;
+
+    assert_killed(&output);
+    assert!(output.duration >= max);
+}
+
+#[tokio::test]
+async fn maximum_kills_command_with_steady_output() {
+    let max = Duration::from_millis(700);
+    let steady = sh("for i in $(seq 100); do echo tick; sleep 0.1; done");
+
+    let output = run(steady, NO_MINIMUM, max, Duration::from_millis(600)).await;
+
+    assert_killed(&output);
+    assert!(output.duration >= max);
+    assert!(output.stdout.starts_with(b"tick\n"));
+}
+
+#[tokio::test]
+async fn inactivity_kills_idle_command() {
+    let activity = Duration::from_millis(300);
+    let idle = sh("echo first; sleep 5; echo never");
+
+    let output = run(idle, NO_MINIMUM, Duration::from_secs(10), activity).await;
+
+    assert_killed(&output);
+    assert_eq!(output.stdout, b"first\n");
+    assert!(output.duration >= activity);
+    assert!(output.duration < Duration::from_secs(3));
+}
+
+// Runs for longer than the activity timeout, on either stream.
+#[tokio::test]
+async fn output_extends_deadline() {
+    let activity = Duration::from_millis(800);
+    let chatty = sh("for i in 1 2 3 4; do echo $i; sleep 0.2; echo $i >&2; sleep 0.2; done");
+
+    let output = run(chatty, NO_MINIMUM, Duration::from_secs(20), activity).await;
+
+    assert_exited(&output, 0);
+    assert_eq!(output.stdout, b"1\n2\n3\n4\n");
+    assert_eq!(output.stderr, b"1\n2\n3\n4\n");
+    assert!(output.duration > activity);
+}
+
+// The group kill cannot reach a command that joined its parent's group.
+#[tokio::test]
+async fn command_that_left_its_group_is_killed() {
+    let mut command = Command::new("perl");
+    command.args(["-e", "setpgrp(0, getpgrp(getppid())) or die; sleep 5"]);
+    let max = Duration::from_millis(500);
+
+    let output = run(command, NO_MINIMUM, max, max).await;
+
+    assert_killed(&output);
+    assert!(output.duration < Duration::from_secs(3));
 }
 
 // A stream that is always readable must not starve the timer. The output is

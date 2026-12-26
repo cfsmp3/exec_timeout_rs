@@ -1,12 +1,12 @@
 use anyhow::{Context, Result};
-use command_timeout::{run_command_with_timeout, CommandError, CommandOutput};
+use command_timeout::{CommandError, CommandOutput, run_command_with_timeout};
 use std::collections::HashMap;
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 use tempfile::Builder;
-use tracing::{error, info, warn, Level};
+use tracing::{Level, error, info, warn};
 use tracing_subscriber::FmtSubscriber;
 
 // Define the Git repository URL
@@ -70,7 +70,7 @@ async fn main() -> Result<(), anyhow::Error> {
             let dir = Builder::new()
                 .prefix(&format!(
                     "clone_{}",
-                    url.split('/').last().unwrap_or("repo")
+                    url.split('/').next_back().unwrap_or("repo")
                 ))
                 .tempdir()
                 .context("Failed to create temporary directory");
@@ -145,7 +145,7 @@ async fn clone_repository(
     //error handling
     match result {
         Ok(output) => {
-            handle_command_output(output, repo_url, &target_path.to_path_buf());
+            handle_command_output(output, repo_url, target_path);
         }
         Err(e) => {
             // Log specific details first
@@ -155,10 +155,10 @@ async fn clone_repository(
                 CommandError::Io(io_err) => error!("IO error reading output: {}", io_err),
                 CommandError::Kill(io_err) => error!("Error sending kill signal: {}", io_err),
                 CommandError::Wait(io_err) => error!("Error waiting for command exit: {}", io_err),
-                // Use 'ref msg' to borrow the string instead of moving it
-                CommandError::InvalidTimeout(ref msg) => error!("Invalid timeout config: {}", msg),
+                CommandError::InvalidTimeout(msg) => error!("Invalid timeout config: {}", msg),
                 CommandError::StdoutPipe => error!("Failed to get stdout pipe from command"),
                 CommandError::StderrPipe => error!("Failed to get stderr pipe from command"),
+                other => error!("Unexpected error: {}", other),
             }
             error!("Command execution failed."); // General failure message
 
@@ -176,7 +176,7 @@ async fn clone_repository(
     Ok(())
 }
 
-fn handle_command_output(output: CommandOutput, repo_url: &str, target_path: &PathBuf) {
+fn handle_command_output(output: CommandOutput, repo_url: &str, target_path: &Path) {
     info!("Finished cloning '{}'.", repo_url);
     info!("Total Duration: {:?}", output.duration);
     info!("Timed Out: {}", output.timed_out);
@@ -217,7 +217,7 @@ fn handle_command_output(output: CommandOutput, repo_url: &str, target_path: &Pa
         // For full stderr: warn!("Stderr:\n{}", String::from_utf8_lossy(&output.stderr));
     }
 
-    if output.exit_status.map_or(false, |s| s.success()) && !output.timed_out {
+    if output.exit_status.is_some_and(|s| s.success()) && !output.timed_out {
         info!("---> Clone completed successfully for '{}'! <---", repo_url);
     } else if output.timed_out {
         error!("---> Clone FAILED due to timeout for '{}'! <---", repo_url);

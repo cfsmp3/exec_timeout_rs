@@ -2,6 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/command_timeout.svg)](https://crates.io/crates/command_timeout)
 [![docs.rs](https://docs.rs/command_timeout/badge.svg)](https://docs.rs/command_timeout)
+[![CI](https://github.com/cfsmp3/exec_timeout_rs/actions/workflows/ci.yml/badge.svg)](https://github.com/cfsmp3/exec_timeout_rs/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
 A Rust library providing an async (Tokio) function to run external commands with advanced timeout capabilities. "Advanced" means that the timeout can be extended if the external
@@ -33,9 +34,9 @@ The primary goal is to allow commands to run as long as they are actively making
 *   **Detailed Results:** Returns a struct (`CommandOutput`) containing captured output, exit status (`Option<ExitStatus>`), total duration, and whether a timeout occurred.
 *   **Tracing Integration:** Uses the `tracing` crate (`debug!` level) for detailed logging of internal events (spawning, deadlines, activity, kills).
 
-## Platform Limitations
+## Platforms
 
-*   **Linux Only:** This crate relies on Linux-specific features (`setpgid`, `killpg` with SIGKILL) for process group management and termination. It will not compile or work correctly on other platforms like Windows or macOS. This is intentional.
+Linux and macOS. Requires Rust 1.85 or later.
 
 ## Installation
 
@@ -43,7 +44,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-command_timeout = "0.1"
+command_timeout = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -51,7 +52,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 The main entry point is the run_command_with_timeout async function.
 
-```rust
+```rust,no_run
 use command_timeout::{run_command_with_timeout, CommandError};
 use std::os::unix::process::ExitStatusExt; // For signal()
 use std::process::Command;
