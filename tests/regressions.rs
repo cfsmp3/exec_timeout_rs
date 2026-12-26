@@ -38,7 +38,13 @@ async fn early_output_respects_minimum() {
     let min = Duration::from_millis(1500);
     let activity = Duration::from_millis(200);
 
-    let output = run(sh("echo hi; sleep 5"), min, Duration::from_secs(4), activity).await;
+    let output = run(
+        sh("echo hi; sleep 5"),
+        min,
+        Duration::from_secs(4),
+        activity,
+    )
+    .await;
 
     assert!(output.timed_out);
     assert!(output.duration >= min, "killed after {:?}", output.duration);
@@ -54,7 +60,11 @@ async fn background_child_does_not_block_return() {
     assert!(!output.timed_out);
     assert_eq!(output.stdout, b"out\n");
     assert_eq!(output.stderr, b"err\n");
-    assert!(output.duration < Duration::from_secs(3), "{:?}", output.duration);
+    assert!(
+        output.duration < Duration::from_secs(3),
+        "{:?}",
+        output.duration
+    );
 }
 
 // A descendant in its own session survives the group kill and keeps the pipe.
@@ -66,7 +76,11 @@ async fn escaped_descendant_does_not_block_return() {
     let output = run(sh("setsid sleep 5 & sleep 5"), NO_MINIMUM, max, max).await;
 
     assert!(output.timed_out);
-    assert!(output.duration < Duration::from_secs(3), "{:?}", output.duration);
+    assert!(
+        output.duration < Duration::from_secs(3),
+        "{:?}",
+        output.duration
+    );
 }
 
 #[tokio::test]
