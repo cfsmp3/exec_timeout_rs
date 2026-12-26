@@ -63,8 +63,39 @@ struct TimeoutConfig {
     absolute_deadline: Instant,
 }
 
+/// Kills the process group on drop unless disarmed. Covers a cancelled future
+/// and early error returns, where `kill_on_drop` only reaches the direct child.
+struct GroupKillGuard {
+    pgid: Option<Pid>,
+}
+
+impl GroupKillGuard {
+    fn new(child: &Child) -> Self {
+        let pgid = child.id().map(|pid| Pid::from_raw(pid as i32));
+        Self { pgid }
+    }
+
+    /// Call once the leader is reaped: its id may then be reused.
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+impl Drop for GroupKillGuard {
+    fn drop(&mut self) {
+        let Some(pgid) = self.pgid else {
+            return;
+        };
+
+        if let Err(e) = killpg(pgid, Signal::SIGKILL) {
+            debug!(pgid = pgid.as_raw(), error = %e, "Could not kill process group on drop");
+        }
+    }
+}
+
 /// Holds the state during command execution.
 struct CommandExecutionState<R1: AsyncRead + Unpin, R2: AsyncRead + Unpin> {
+    group_guard: GroupKillGuard, // Declared before `child` to be dropped first
     child: Child,
     stdout_reader: Option<BufReader<R1>>,
     stderr_reader: Option<BufReader<R2>>,
@@ -120,6 +151,7 @@ fn spawn_command_and_setup_state(
     debug!(deadline = ?initial_deadline, "Initial deadline set");
 
     Ok(CommandExecutionState {
+        group_guard: GroupKillGuard::new(&child),
         child,
         stdout_reader: Some(BufReader::new(stdout_pipe)),
         stderr_reader: Some(BufReader::new(stderr_pipe)),
@@ -373,6 +405,7 @@ async fn run_command_loop(
                 state.exit_status = match result {
                     Ok(status) => {
                         debug!(status = %status, "Process exited naturally");
+                        state.group_guard.disarm();
                         Some(status)
                     },
                     Err(e) => {
@@ -398,6 +431,7 @@ async fn run_command_loop(
                 match handle_timeout_event(&mut state.child, triggered_deadline, timeouts).await {
                     Ok(Some(status)) => {
                         debug!("Timeout detected but process already exited.");
+                        state.group_guard.disarm();
                         state.exit_status = Some(status);
                         state.timed_out = false; // Not actually killed by us
                     }
@@ -577,6 +611,7 @@ pub async fn run_command_with_timeout(
         state.timed_out,
     )
     .await?;
+    state.group_guard.disarm();
 
     let end_time = Instant::now();
     let duration = end_time.duration_since(start_time);

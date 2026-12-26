@@ -68,3 +68,21 @@ async fn escaped_descendant_does_not_block_return() {
     assert!(output.timed_out);
     assert!(output.duration < Duration::from_secs(3), "{:?}", output.duration);
 }
+
+#[tokio::test]
+async fn dropping_future_kills_descendants() {
+    let marker = tempfile::tempdir().unwrap();
+    let started = marker.path().join("started");
+    let survived = marker.path().join("survived");
+    let mut command = sh("(touch \"$1\"; sleep 1; touch \"$2\") & wait");
+    command.arg("sh").arg(&started).arg(&survived);
+    let long = Duration::from_secs(10);
+
+    let run = run_command_with_timeout(command, NO_MINIMUM, long, long);
+    let cancelled = tokio::time::timeout(Duration::from_millis(500), run).await;
+    assert!(cancelled.is_err());
+    assert!(started.exists());
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!survived.exists(), "grandchild outlived the dropped future");
+}
