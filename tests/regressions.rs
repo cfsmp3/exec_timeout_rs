@@ -43,3 +43,28 @@ async fn early_output_respects_minimum() {
     assert!(output.timed_out);
     assert!(output.duration >= min, "killed after {:?}", output.duration);
 }
+
+// `sleep` inherits stdout, so EOF only comes long after `sh` exits.
+#[tokio::test]
+async fn background_child_does_not_block_return() {
+    let max = Duration::from_secs(1);
+
+    let output = run(sh("sleep 5 & echo out; echo err >&2"), NO_MINIMUM, max, max).await;
+
+    assert!(!output.timed_out);
+    assert_eq!(output.stdout, b"out\n");
+    assert_eq!(output.stderr, b"err\n");
+    assert!(output.duration < Duration::from_secs(3), "{:?}", output.duration);
+}
+
+// A descendant in its own session survives the group kill and keeps the pipe.
+#[cfg(target_os = "linux")] // macOS has no setsid(1)
+#[tokio::test]
+async fn escaped_descendant_does_not_block_return() {
+    let max = Duration::from_millis(500);
+
+    let output = run(sh("setsid sleep 5 & sleep 5"), NO_MINIMUM, max, max).await;
+
+    assert!(output.timed_out);
+    assert!(output.duration < Duration::from_secs(3), "{:?}", output.duration);
+}

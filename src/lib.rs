@@ -13,6 +13,10 @@ use nix::sys::signal::{killpg, Signal};
 use nix::unistd::Pid;
 // --- End add ---
 
+/// How long to keep reading output once the command is gone. A descendant that
+/// inherited the pipes can hold them open indefinitely, so EOF may never come.
+const DRAIN_GRACE: Duration = Duration::from_millis(500);
+
 // --- Structs and Enums ---
 
 /// Represents the output of a command executed with `run_command_with_timeout`.
@@ -183,6 +187,27 @@ async fn read_stream_chunk<R: AsyncRead + Unpin>(
         Ok(0) => Ok(None),    // EOF
         Ok(n) => Ok(Some(n)), // Read n bytes
         Err(e) => Err(e),
+    }
+}
+
+/// Drains a reader until EOF or `DRAIN_GRACE`, keeping whatever was read.
+async fn drain_with_grace<R: AsyncRead + Unpin>(
+    reader_opt: &mut Option<BufReader<R>>,
+    buffer: &mut Vec<u8>,
+    read_buf: &mut Vec<u8>,
+    stream_name: &str,
+) -> Result<(), CommandError> {
+    let drain = drain_reader(reader_opt, buffer, read_buf, stream_name);
+
+    match tokio::time::timeout(DRAIN_GRACE, drain).await {
+        Ok(result) => result,
+        Err(_) => {
+            warn!(
+                "{} still held open by another process, output may be incomplete",
+                stream_name
+            );
+            Ok(())
+        }
     }
 }
 
@@ -529,20 +554,21 @@ pub async fn run_command_with_timeout(
 
     // Drain remaining output after loop exit (natural exit or timeout break)
     debug!("Command loop finished. Draining remaining output streams.");
-    drain_reader(
-        &mut state.stdout_reader,
-        &mut state.stdout_buffer,
-        &mut state.stdout_read_buffer,
-        "stdout",
-    )
-    .await?;
-    drain_reader(
-        &mut state.stderr_reader,
-        &mut state.stderr_buffer,
-        &mut state.stderr_read_buffer,
-        "stderr",
-    )
-    .await?;
+    // Concurrently, so a stuck stream does not use up the other one's grace.
+    tokio::try_join!(
+        drain_with_grace(
+            &mut state.stdout_reader,
+            &mut state.stdout_buffer,
+            &mut state.stdout_read_buffer,
+            "stdout",
+        ),
+        drain_with_grace(
+            &mut state.stderr_reader,
+            &mut state.stderr_buffer,
+            &mut state.stderr_read_buffer,
+            "stderr",
+        ),
+    )?;
 
     // Post-loop processing: Final wait if killed and status not yet obtained
     let final_exit_status = finalize_exit_status(
