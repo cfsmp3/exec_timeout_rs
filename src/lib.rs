@@ -351,7 +351,35 @@ async fn run_command_loop(
                 break; // Process finished naturally
             }
 
-            // 2. Read from stdout (Safer access pattern)
+            // 2. Check for timeout. Must precede the reads: a stream that is
+            // always ready (e.g. `yes`) would otherwise starve the timer.
+            _ = &mut deadline_sleep, if can_check_timeout => {
+                let now = Instant::now();
+                let triggered_deadline = if now >= timeouts.absolute_deadline {
+                    debug!("Absolute deadline exceeded. Triggering timeout.");
+                    timeouts.absolute_deadline
+                } else {
+                    debug!("Activity timeout likely exceeded. Triggering timeout.");
+                    state.current_deadline
+                };
+
+                match handle_timeout_event(&mut state.child, triggered_deadline, timeouts).await {
+                    Ok(Some(status)) => {
+                        debug!("Timeout detected but process already exited.");
+                        state.exit_status = Some(status);
+                        state.timed_out = false; // Not actually killed by us
+                    }
+                    Ok(None) => {
+                        state.timed_out = true; // Timeout occurred, kill attempted/succeeded.
+                    }
+                    Err(e) => {
+                        return Err(e); // Error during kill or subsequent check
+                    }
+                }
+                break; // Exit loop after timeout event
+            }
+
+            // 3. Read from stdout (Safer access pattern)
             read_result = async {
                 if let Some(reader) = state.stdout_reader.as_mut() {
                     if state.exit_status.is_none() {
@@ -379,7 +407,7 @@ async fn run_command_loop(
                 state.stdout_read_buffer.clear(); // Clear after processing
             }
 
-            // 3. Read from stderr (Safer access pattern)
+            // 4. Read from stderr (Safer access pattern)
             read_result = async {
                  if let Some(reader) = state.stderr_reader.as_mut() {
                      if state.exit_status.is_none() {
@@ -406,36 +434,8 @@ async fn run_command_loop(
                 }
                 state.stderr_read_buffer.clear(); // Clear after processing
             }
-
-            
-// 4. Check for timeout
-_ = &mut deadline_sleep, if can_check_timeout => {
-    let now = Instant::now();
-    let triggered_deadline = if now >= timeouts.absolute_deadline {
-        debug!("Absolute deadline exceeded. Triggering timeout.");
-        timeouts.absolute_deadline
-    } else {
-        debug!("Activity timeout likely exceeded. Triggering timeout.");
-        state.current_deadline
-    };
-
-    match handle_timeout_event(&mut state.child, triggered_deadline, timeouts).await {
-        Ok(Some(status)) => {
-            debug!("Timeout detected but process already exited.");
-            state.exit_status = Some(status);
-            state.timed_out = false; // Not actually killed by us
         }
-        Ok(None) => {
-            state.timed_out = true; // Timeout occurred, kill attempted/succeeded.
-        }
-        Err(e) => {
-            return Err(e); // Error during kill or subsequent check
-        }
-    }
-    break; // Exit loop after timeout event
-}
-}
-} // end loop
+    } // end loop
 
     Ok(())
 }
