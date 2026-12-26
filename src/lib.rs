@@ -155,8 +155,15 @@ fn handle_stream_activity(
         stream = stream_name,
         "Activity detected"
     );
-    let new_deadline = calculate_new_deadline(timeouts.absolute_deadline, timeouts.activity);
-    
+    let activity_deadline = calculate_new_deadline(timeouts.absolute_deadline, timeouts.activity);
+
+    // Output must not cut the guaranteed minimum short. E.g. minimum 5s,
+    // activity 1s, output at 0.1s: deadline is 5s, not 1.1s.
+    let minimum_deadline = timeouts.start_time + timeouts.minimum;
+    let new_deadline = activity_deadline
+        .max(minimum_deadline)
+        .min(timeouts.absolute_deadline);
+
     if *current_deadline < timeouts.absolute_deadline && new_deadline != *current_deadline {
         debug!(old = ?*current_deadline, new = ?new_deadline, "Updating deadline");
         *current_deadline = new_deadline;

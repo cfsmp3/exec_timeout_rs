@@ -31,3 +31,15 @@ async fn fast_output_does_not_defeat_maximum() {
     assert!(output.timed_out);
     assert!(output.stdout.len() < TOTAL_BYTES, "read everything");
 }
+
+// Issue #11: early output used to pull the deadline below the minimum.
+#[tokio::test]
+async fn early_output_respects_minimum() {
+    let min = Duration::from_millis(1500);
+    let activity = Duration::from_millis(200);
+
+    let output = run(sh("echo hi; sleep 5"), min, Duration::from_secs(4), activity).await;
+
+    assert!(output.timed_out);
+    assert!(output.duration >= min, "killed after {:?}", output.duration);
+}
