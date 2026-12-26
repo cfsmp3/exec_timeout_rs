@@ -2,7 +2,7 @@
 
 use command_timeout::{run_command_with_timeout, CommandOutput};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const NO_MINIMUM: Duration = Duration::ZERO;
 
@@ -85,4 +85,14 @@ async fn dropping_future_kills_descendants() {
 
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(!survived.exists(), "grandchild outlived the dropped future");
+}
+
+#[tokio::test]
+async fn huge_durations_do_not_panic() {
+    let start = Instant::now();
+
+    let output = run(sh("echo hi"), NO_MINIMUM, Duration::MAX, Duration::MAX).await;
+
+    assert!(!output.timed_out);
+    assert!(start.elapsed() < Duration::from_secs(3));
 }

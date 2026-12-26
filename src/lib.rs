@@ -110,6 +110,14 @@ struct CommandExecutionState<R1: AsyncRead + Unpin, R2: AsyncRead + Unpin> {
 
 // --- Helper Functions (Definitions Before Use) ---
 
+/// `base + delay`, or about 30 years ahead when that is not representable, so
+/// `Duration::MAX` can mean "no limit".
+fn deadline_after(base: Instant, delay: Duration) -> Instant {
+    const FAR_FUTURE: Duration = Duration::from_secs(60 * 60 * 24 * 365 * 30);
+
+    base.checked_add(delay).unwrap_or_else(|| base + FAR_FUTURE)
+}
+
 /// Validates the timeout durations.
 fn validate_timeouts(min: Duration, max: Duration, activity: Duration) -> Result<(), CommandError> {
     if min > max {
@@ -167,7 +175,7 @@ fn spawn_command_and_setup_state(
 
 /// Calculates the next deadline based on activity, capped by the absolute deadline.
 fn calculate_new_deadline(absolute_deadline: Instant, activity_timeout: Duration) -> Instant {
-    let potential_new_deadline = Instant::now() + activity_timeout;
+    let potential_new_deadline = deadline_after(Instant::now(), activity_timeout);
     let new_deadline = std::cmp::min(potential_new_deadline, absolute_deadline);
     debug!(
         potential = ?potential_new_deadline,
@@ -195,7 +203,7 @@ fn handle_stream_activity(
 
     // Output must not cut the guaranteed minimum short. E.g. minimum 5s,
     // activity 1s, output at 0.1s: deadline is 5s, not 1.1s.
-    let minimum_deadline = timeouts.start_time + timeouts.minimum;
+    let minimum_deadline = deadline_after(timeouts.start_time, timeouts.minimum);
     let new_deadline = activity_deadline
         .max(minimum_deadline)
         .min(timeouts.absolute_deadline);
@@ -547,10 +555,10 @@ pub async fn run_command_with_timeout(
     validate_timeouts(minimum_timeout, maximum_timeout, activity_timeout)?;
 
     let start_time = Instant::now();
-    let absolute_deadline = start_time + maximum_timeout;
+    let absolute_deadline = deadline_after(start_time, maximum_timeout);
     let initial_deadline = std::cmp::min(
         absolute_deadline,
-        start_time + std::cmp::max(minimum_timeout, activity_timeout),
+        deadline_after(start_time, std::cmp::max(minimum_timeout, activity_timeout)),
     );
 
     let timeout_config = TimeoutConfig {
