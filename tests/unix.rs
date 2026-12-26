@@ -4,7 +4,7 @@
 //! machines. They only need to tell "killed" from "ran to the end".
 #![cfg(unix)]
 
-use command_timeout::{CommandError, CommandOutput, run_command_with_timeout};
+use command_timeout::{CommandError, CommandOutput, CommandRunner, run_command_with_timeout};
 use std::io::ErrorKind;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
@@ -44,6 +44,7 @@ async fn captures_both_streams() {
     assert_exited(&output, 0);
     assert_eq!(output.stdout, b"out\n");
     assert_eq!(output.stderr, b"err\n");
+    assert!(!output.truncated);
 }
 
 #[tokio::test]
@@ -219,6 +220,7 @@ async fn background_child_does_not_block_return() {
     let output = run(sh("sleep 5 & echo out; echo err >&2"), NO_MINIMUM, max, max).await;
 
     assert!(!output.timed_out);
+    assert!(output.truncated);
     assert_eq!(output.stdout, b"out\n");
     assert_eq!(output.stderr, b"err\n");
     assert!(
@@ -270,4 +272,68 @@ async fn huge_durations_do_not_panic() {
 
     assert!(!output.timed_out);
     assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn output_limit_discards_the_rest() {
+    let runner = CommandRunner::new().max_output_bytes(1000);
+
+    let output = runner
+        .run(sh("yes | head -c 100000; echo err >&2"))
+        .await
+        .unwrap();
+
+    assert_exited(&output, 0);
+    assert!(output.truncated);
+    assert_eq!(output.stdout.len(), 1000);
+    assert_eq!(output.stderr, b"err\n");
+}
+
+fn graceful(grace: Duration) -> CommandRunner {
+    CommandRunner::new()
+        .maximum_timeout(Duration::from_millis(500))
+        .termination_grace(grace)
+}
+
+#[tokio::test]
+async fn grace_lets_command_clean_up() {
+    let script = "trap 'echo bye; exit 3' TERM; for i in $(seq 100); do sleep 0.05; done";
+
+    let output = graceful(Duration::from_secs(10))
+        .run(sh(script))
+        .await
+        .unwrap();
+
+    assert!(output.timed_out);
+    assert_eq!(output.exit_status.unwrap().code(), Some(3));
+    assert_eq!(output.stdout, b"bye\n");
+    assert!(output.duration < Duration::from_secs(4));
+}
+
+// Constant output must not extend the grace period either.
+#[tokio::test]
+async fn grace_expiry_kills_stubborn_command() {
+    let grace = Duration::from_millis(300);
+    let script = "trap '' TERM; for i in $(seq 100); do echo no; sleep 0.05; done";
+
+    let output = graceful(grace).run(sh(script)).await.unwrap();
+
+    assert_killed(&output);
+    assert!(output.duration >= Duration::from_millis(500) + grace);
+    assert!(output.duration < Duration::from_secs(4));
+}
+
+// `sh` dies from SIGTERM, its child ignores it. EOF proves the child is gone.
+#[tokio::test]
+async fn stubborn_descendant_is_killed_after_grace() {
+    let script = "(trap '' TERM; for i in $(seq 100); do sleep 0.05; done) & wait";
+
+    let output = graceful(Duration::from_secs(10))
+        .run(sh(script))
+        .await
+        .unwrap();
+
+    assert!(output.timed_out);
+    assert!(!output.truncated);
+    assert!(output.duration < Duration::from_secs(4));
 }

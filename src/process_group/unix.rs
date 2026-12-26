@@ -1,4 +1,4 @@
-//! Owns the process group of a command, so its descendants die with it.
+//! Unix: a process group led by the command.
 
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
@@ -8,8 +8,6 @@ use std::process::Command;
 use tokio::process::Child;
 use tracing::debug;
 
-/// Kills the group on drop unless disarmed. Covers a cancelled future and early
-/// error returns, where tokio's `kill_on_drop` only reaches the direct child.
 pub(crate) struct ProcessGroup {
     pgid: Option<Pid>,
 }
@@ -29,11 +27,20 @@ impl ProcessGroup {
     }
 
     pub(crate) fn kill(&self) -> io::Result<()> {
+        self.signal(Signal::SIGKILL)
+    }
+
+    /// Asks the group to exit.
+    pub(crate) fn terminate(&self) -> io::Result<()> {
+        self.signal(Signal::SIGTERM)
+    }
+
+    fn signal(&self, signal: Signal) -> io::Result<()> {
         let Some(pgid) = self.pgid else {
             return Ok(());
         };
 
-        killpg(pgid, Signal::SIGKILL).map_err(io::Error::from)
+        killpg(pgid, signal).map_err(io::Error::from)
     }
 
     /// Call once the leader is reaped: its id may then be reused.

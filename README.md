@@ -29,14 +29,16 @@ The primary goal is to allow commands to run as long as they are actively making
 *   **Async Execution:** Built on Tokio for non-blocking command execution.
 *   **Sophisticated Timeouts:** Combines minimum execution time, maximum execution time, and inactivity detection.
 *   **Activity Detection:** Monitors stdout and stderr; any output resets the inactivity timer.
-*   **Robust Termination:** Kills the entire process group (using `SIGKILL` via `nix::sys::signal::killpg`) to ensure child processes (like `sleep` started by `sh`) are also terminated.
-*   **Output Capture:** Captures stdout and stderr as raw `Vec<u8>`, suitable for binary data.
+*   **Robust Termination:** Kills the command together with its descendants, also when the future is dropped. Optionally sends `SIGTERM` first.
+*   **Output Capture:** Captures stdout and stderr as raw `Vec<u8>`, suitable for binary data, with an optional size limit.
 *   **Detailed Results:** Returns a struct (`CommandOutput`) containing captured output, exit status (`Option<ExitStatus>`), total duration, and whether a timeout occurred.
 *   **Tracing Integration:** Uses the `tracing` crate (`debug!` level) for detailed logging of internal events (spawning, deadlines, activity, kills).
 
 ## Platforms
 
-Linux and macOS. Requires Rust 1.85 or later.
+Linux, macOS and Windows. Requires Rust 1.85 or later.
+
+On Windows, descendants are tracked with a job object. One started in the instant between the command's launch and its assignment to the job can escape the kill.
 
 ## Installation
 
@@ -50,7 +52,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 ## Usage
 
-The main entry point is the run_command_with_timeout async function.
+The main entry point is the `run_command_with_timeout` async function.
 
 ```rust,no_run
 use command_timeout::{run_command_with_timeout, CommandError};
@@ -96,6 +98,29 @@ async fn main() -> Result<(), CommandError> {
     println!("Stdout:\n{}", String::from_utf8_lossy(&result.stdout));
     println!("Stderr:\n{}", String::from_utf8_lossy(&result.stderr));
 
+    Ok(())
+}
+```
+
+`CommandRunner` offers more options:
+
+```rust,no_run
+use command_timeout::{CommandError, CommandRunner};
+use std::process::Command;
+use std::time::Duration;
+
+#[tokio::main]
+async fn main() -> Result<(), CommandError> {
+    let runner = CommandRunner::new()
+        .activity_timeout(Duration::from_secs(30))
+        .max_output_bytes(10 * 1024 * 1024) // Per stream
+        .termination_grace(Duration::from_secs(5)); // SIGTERM, then SIGKILL
+
+    let mut command = Command::new("git");
+    command.args(["clone", "--progress", "https://github.com/git/git.git"]);
+
+    let output = runner.run(command).await?;
+    println!("Timed out: {}, truncated: {}", output.timed_out, output.truncated);
     Ok(())
 }
 ```

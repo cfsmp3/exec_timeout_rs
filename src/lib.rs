@@ -1,20 +1,20 @@
 //! Run external commands from Tokio with timeouts that extend while the command
 //! makes progress, i.e. while it writes to stdout or stderr.
 //!
-//! See [`run_command_with_timeout`].
+//! See [`run_command_with_timeout`], or [`CommandRunner`] for more options.
 
 mod capture;
+mod command_runner;
 mod error;
 mod process_group;
 mod runner;
 mod timeouts;
 
+pub use command_runner::CommandRunner;
 pub use error::CommandError;
 
 use std::process::{Command, ExitStatus};
-use std::time::{Duration, Instant};
-use timeouts::Timeouts;
-use tracing::instrument;
+use std::time::Duration;
 
 /// The outcome of a command that was started successfully.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +30,10 @@ pub struct CommandOutput {
     pub duration: Duration,
     /// Whether the command was killed for exceeding a timeout.
     pub timed_out: bool,
+    /// Whether output is missing: it exceeded
+    /// [`CommandRunner::max_output_bytes`], or another process still held
+    /// stdout or stderr when the command was gone.
+    pub truncated: bool,
 }
 
 /// Runs `command`, capturing its output, and kills it if it takes too long.
@@ -40,13 +44,13 @@ pub struct CommandOutput {
 /// - `activity_timeout`: the command is killed after this long without output,
 ///   once `minimum_timeout` has passed.
 ///
-/// The command runs in its own process group and the whole group is killed with
-/// it, also when the returned future is dropped. Processes a command leaves
+/// The command runs in its own process group (a job object on Windows) and the
+/// whole group is killed with it, also when the returned future is dropped. Processes a command leaves
 /// behind when it exits by itself are not killed. Output is collected for at
 /// most 500 ms after the command is gone, even if such a process still holds
 /// stdout or stderr.
 ///
-/// Output is kept in memory without limit.
+/// Output is kept in memory without limit. Use [`CommandRunner`] to set one.
 ///
 /// # Errors
 ///
@@ -68,8 +72,8 @@ pub struct CommandOutput {
 ///
 /// # #[tokio::main]
 /// # async fn main() -> Result<(), command_timeout::CommandError> {
-/// let mut command = Command::new("echo");
-/// command.arg("hello");
+/// let mut command = Command::new("cargo");
+/// command.arg("--version");
 ///
 /// let output = run_command_with_timeout(
 ///     command,
@@ -80,24 +84,25 @@ pub struct CommandOutput {
 /// .await?;
 ///
 /// assert!(!output.timed_out);
-/// assert_eq!(output.stdout, b"hello\n");
+/// assert!(output.stdout.starts_with(b"cargo"));
 /// # Ok(())
 /// # }
 /// ```
-#[instrument(skip(command), fields(command = ?command.get_program(), args = ?command.get_args()))]
 pub async fn run_command_with_timeout(
     command: Command,
     minimum_timeout: Duration,
     maximum_timeout: Duration,
     activity_timeout: Duration,
 ) -> Result<CommandOutput, CommandError> {
-    let start = Instant::now();
-    let timeouts = Timeouts::new(start, minimum_timeout, maximum_timeout, activity_timeout)?;
-
-    runner::run(command, start, timeouts).await
+    CommandRunner::new()
+        .minimum_timeout(minimum_timeout)
+        .maximum_timeout(maximum_timeout)
+        .activity_timeout(activity_timeout)
+        .run(command)
+        .await
 }
 
-/// Compiles the README example.
-#[cfg(doctest)]
+/// Compiles the README examples, which use Unix-only APIs.
+#[cfg(all(doctest, unix))]
 #[doc = include_str!("../README.md")]
 struct Readme;

@@ -17,6 +17,9 @@ tracing = "0.1"
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", features = ["process", "signal"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_JobObjects"] }
+
 [dev-dependencies]
 anyhow = "1"
 futures = "0.3"

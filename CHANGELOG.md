@@ -11,7 +11,9 @@
 
 ### Added
 
-- macOS support.
+- macOS and Windows support.
+- `CommandRunner`, with an output size limit and a SIGTERM grace period.
+- `CommandOutput::truncated`.
 
 ### Fixed
 
