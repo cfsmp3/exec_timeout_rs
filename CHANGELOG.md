@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+### Changed
+
+- Breaking: requires Rust 1.85.
+- Breaking: `CommandOutput` and `CommandError` are `#[non_exhaustive]`.
+- Logging, `tempfile`, `anyhow`, `futures` and `libc` are no longer pulled in,
+  and only the needed `tokio` features are enabled.
+
+### Added
+
+- macOS and Windows support.
+- `CommandRunner`, with an output size limit and a SIGTERM grace period.
+- `CommandOutput::truncated`.
+- `command-timeout` program, in the separate `command_timeout_cli` crate.
+
+### Fixed
+
+- A command that moved itself to another process group is now killed.
+
 ## 0.1.4 (unreleased)
 
 ### Fixed

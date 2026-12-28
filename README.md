@@ -2,6 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/command_timeout.svg)](https://crates.io/crates/command_timeout)
 [![docs.rs](https://docs.rs/command_timeout/badge.svg)](https://docs.rs/command_timeout)
+[![CI](https://github.com/cfsmp3/exec_timeout_rs/actions/workflows/ci.yml/badge.svg)](https://github.com/cfsmp3/exec_timeout_rs/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
 A Rust library providing an async (Tokio) function to run external commands with advanced timeout capabilities. "Advanced" means that the timeout can be extended if the external
@@ -28,14 +29,16 @@ The primary goal is to allow commands to run as long as they are actively making
 *   **Async Execution:** Built on Tokio for non-blocking command execution.
 *   **Sophisticated Timeouts:** Combines minimum execution time, maximum execution time, and inactivity detection.
 *   **Activity Detection:** Monitors stdout and stderr; any output resets the inactivity timer.
-*   **Robust Termination:** Kills the entire process group (using `SIGKILL` via `nix::sys::signal::killpg`) to ensure child processes (like `sleep` started by `sh`) are also terminated.
-*   **Output Capture:** Captures stdout and stderr as raw `Vec<u8>`, suitable for binary data.
+*   **Robust Termination:** Kills the command together with its descendants, also when the future is dropped. Optionally sends `SIGTERM` first.
+*   **Output Capture:** Captures stdout and stderr as raw `Vec<u8>`, suitable for binary data, with an optional size limit.
 *   **Detailed Results:** Returns a struct (`CommandOutput`) containing captured output, exit status (`Option<ExitStatus>`), total duration, and whether a timeout occurred.
 *   **Tracing Integration:** Uses the `tracing` crate (`debug!` level) for detailed logging of internal events (spawning, deadlines, activity, kills).
 
-## Platform Limitations
+## Platforms
 
-*   **Linux Only:** This crate relies on Linux-specific features (`setpgid`, `killpg` with SIGKILL) for process group management and termination. It will not compile or work correctly on other platforms like Windows or macOS. This is intentional.
+Linux, macOS and Windows. Requires Rust 1.85 or later.
+
+On Windows, descendants are tracked with a job object. One started in the instant between the command's launch and its assignment to the job can escape the kill.
 
 ## Installation
 
@@ -43,15 +46,15 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-command_timeout = "0.1"
+command_timeout = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 ## Usage
 
-The main entry point is the run_command_with_timeout async function.
+The main entry point is the `run_command_with_timeout` async function.
 
-```rust
+```rust,no_run
 use command_timeout::{run_command_with_timeout, CommandError};
 use std::os::unix::process::ExitStatusExt; // For signal()
 use std::process::Command;
@@ -98,3 +101,37 @@ async fn main() -> Result<(), CommandError> {
     Ok(())
 }
 ```
+
+`CommandRunner` offers more options:
+
+```rust,no_run
+use command_timeout::{CommandError, CommandRunner};
+use std::process::Command;
+use std::time::Duration;
+
+#[tokio::main]
+async fn main() -> Result<(), CommandError> {
+    let runner = CommandRunner::new()
+        .activity_timeout(Duration::from_secs(30))
+        .max_output_bytes(10 * 1024 * 1024) // Per stream
+        .termination_grace(Duration::from_secs(5)); // SIGTERM, then SIGKILL
+
+    let mut command = Command::new("git");
+    command.args(["clone", "--progress", "https://github.com/git/git.git"]);
+
+    let output = runner.run(command).await?;
+    println!("Timed out: {}, truncated: {}", output.timed_out, output.truncated);
+    Ok(())
+}
+```
+
+## Command line
+
+The `cli` directory holds a separate crate with a `command-timeout` program:
+
+```shell
+cargo install --path cli
+command-timeout --activity 30s --max 1h -- git clone --progress https://github.com/git/git.git
+```
+
+Output is printed once the command ends. The exit code is that of the command, or 124 on timeout. A command that reads from the terminal gets stopped, because it runs in the background; redirect or pipe its input.

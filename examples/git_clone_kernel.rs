@@ -1,12 +1,13 @@
 // examples/git_clone_kernel.rs
 
-use command_timeout::{run_command_with_timeout, CommandError, CommandOutput};
+use command_timeout::{CommandError, CommandOutput, run_command_with_timeout};
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf; // <<< Import PathBuf
 use std::process::{Command, ExitStatus};
 use std::time::Duration;
 use tempfile::Builder;
-use tracing::{error, info, warn, Level};
+use tracing::{Level, error, info, warn};
 use tracing_subscriber::FmtSubscriber;
 
 // Define the Git repository URL
@@ -34,12 +35,12 @@ async fn main() -> Result<(), anyhow::Error> {
     let min_timeout = Duration::from_secs(10);
     let max_timeout = Duration::from_secs(60 * 60 * 24 * 7); // 1 week (effectively infinite)
     let activity_timeout = Duration::from_secs(60 * 5); // 5 minutes
-                                                        // -----------------------------
+    // -----------------------------
 
     // Create a temporary directory builder
     let temp_dir_builder = Builder::new().prefix("kernel_clone_persistent").tempdir()?; // Use a different prefix
-                                                                                        // --- CHANGE: Keep the path instead of the TempDir object ---
-    let clone_target_path_buf: PathBuf = temp_dir_builder.into_path();
+    // --- CHANGE: Keep the path instead of the TempDir object ---
+    let clone_target_path_buf: PathBuf = temp_dir_builder.keep();
     // --- END CHANGE ---
     let clone_target_path_str = clone_target_path_buf.to_str().unwrap_or("."); // Use "." as fallback if path invalid unicode
 
@@ -83,10 +84,10 @@ async fn main() -> Result<(), anyhow::Error> {
                 CommandError::Io(io_err) => error!("IO error reading output: {}", io_err),
                 CommandError::Kill(io_err) => error!("Error sending kill signal: {}", io_err),
                 CommandError::Wait(io_err) => error!("Error waiting for command exit: {}", io_err),
-                // Use 'ref msg' to borrow the string instead of moving it
-                CommandError::InvalidTimeout(ref msg) => error!("Invalid timeout config: {}", msg),
+                CommandError::InvalidTimeout(msg) => error!("Invalid timeout config: {}", msg),
                 CommandError::StdoutPipe => error!("Failed to get stdout pipe from command"),
                 CommandError::StderrPipe => error!("Failed to get stderr pipe from command"),
+                other => error!("Unexpected error: {}", other),
             }
             error!("Command execution failed."); // General failure message
 
@@ -122,6 +123,7 @@ fn handle_command_output(output: CommandOutput) {
                 warn!("Exit Code: {}", code);
             }
             // signal() is now available because ExitStatusExt is in scope
+            #[cfg(unix)]
             if let Some(signal) = status.signal() {
                 warn!("Terminated by Signal: {}", signal);
             }
@@ -149,7 +151,7 @@ fn handle_command_output(output: CommandOutput) {
         // For full stderr: warn!("Stderr:\n{}", String::from_utf8_lossy(&output.stderr));
     }
 
-    if output.exit_status.map_or(false, |s| s.success()) && !output.timed_out {
+    if output.exit_status.is_some_and(|s| s.success()) && !output.timed_out {
         info!("---> Clone completed successfully! <---");
     } else if output.timed_out {
         error!("---> Clone FAILED due to timeout. <---");
