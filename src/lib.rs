@@ -13,6 +13,10 @@ use nix::sys::signal::{killpg, Signal};
 use nix::unistd::Pid;
 // --- End add ---
 
+/// How long to keep reading output once the command is gone. A descendant that
+/// inherited the pipes can hold them open indefinitely, so EOF may never come.
+const DRAIN_GRACE: Duration = Duration::from_millis(500);
+
 // --- Structs and Enums ---
 
 /// Represents the output of a command executed with `run_command_with_timeout`.
@@ -59,8 +63,39 @@ struct TimeoutConfig {
     absolute_deadline: Instant,
 }
 
+/// Kills the process group on drop unless disarmed. Covers a cancelled future
+/// and early error returns, where `kill_on_drop` only reaches the direct child.
+struct GroupKillGuard {
+    pgid: Option<Pid>,
+}
+
+impl GroupKillGuard {
+    fn new(child: &Child) -> Self {
+        let pgid = child.id().map(|pid| Pid::from_raw(pid as i32));
+        Self { pgid }
+    }
+
+    /// Call once the leader is reaped: its id may then be reused.
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+impl Drop for GroupKillGuard {
+    fn drop(&mut self) {
+        let Some(pgid) = self.pgid else {
+            return;
+        };
+
+        if let Err(e) = killpg(pgid, Signal::SIGKILL) {
+            debug!(pgid = pgid.as_raw(), error = %e, "Could not kill process group on drop");
+        }
+    }
+}
+
 /// Holds the state during command execution.
 struct CommandExecutionState<R1: AsyncRead + Unpin, R2: AsyncRead + Unpin> {
+    group_guard: GroupKillGuard, // Declared before `child` to be dropped first
     child: Child,
     stdout_reader: Option<BufReader<R1>>,
     stderr_reader: Option<BufReader<R2>>,
@@ -74,6 +109,14 @@ struct CommandExecutionState<R1: AsyncRead + Unpin, R2: AsyncRead + Unpin> {
 }
 
 // --- Helper Functions (Definitions Before Use) ---
+
+/// `base + delay`, or about 30 years ahead when that is not representable, so
+/// `Duration::MAX` can mean "no limit".
+fn deadline_after(base: Instant, delay: Duration) -> Instant {
+    const FAR_FUTURE: Duration = Duration::from_secs(60 * 60 * 24 * 365 * 30);
+
+    base.checked_add(delay).unwrap_or_else(|| base + FAR_FUTURE)
+}
 
 /// Validates the timeout durations.
 fn validate_timeouts(min: Duration, max: Duration, activity: Duration) -> Result<(), CommandError> {
@@ -116,6 +159,7 @@ fn spawn_command_and_setup_state(
     debug!(deadline = ?initial_deadline, "Initial deadline set");
 
     Ok(CommandExecutionState {
+        group_guard: GroupKillGuard::new(&child),
         child,
         stdout_reader: Some(BufReader::new(stdout_pipe)),
         stderr_reader: Some(BufReader::new(stderr_pipe)),
@@ -131,7 +175,7 @@ fn spawn_command_and_setup_state(
 
 /// Calculates the next deadline based on activity, capped by the absolute deadline.
 fn calculate_new_deadline(absolute_deadline: Instant, activity_timeout: Duration) -> Instant {
-    let potential_new_deadline = Instant::now() + activity_timeout;
+    let potential_new_deadline = deadline_after(Instant::now(), activity_timeout);
     let new_deadline = std::cmp::min(potential_new_deadline, absolute_deadline);
     debug!(
         potential = ?potential_new_deadline,
@@ -155,8 +199,15 @@ fn handle_stream_activity(
         stream = stream_name,
         "Activity detected"
     );
-    let new_deadline = calculate_new_deadline(timeouts.absolute_deadline, timeouts.activity);
-    
+    let activity_deadline = calculate_new_deadline(timeouts.absolute_deadline, timeouts.activity);
+
+    // Output must not cut the guaranteed minimum short. E.g. minimum 5s,
+    // activity 1s, output at 0.1s: deadline is 5s, not 1.1s.
+    let minimum_deadline = deadline_after(timeouts.start_time, timeouts.minimum);
+    let new_deadline = activity_deadline
+        .max(minimum_deadline)
+        .min(timeouts.absolute_deadline);
+
     if *current_deadline < timeouts.absolute_deadline && new_deadline != *current_deadline {
         debug!(old = ?*current_deadline, new = ?new_deadline, "Updating deadline");
         *current_deadline = new_deadline;
@@ -176,6 +227,27 @@ async fn read_stream_chunk<R: AsyncRead + Unpin>(
         Ok(0) => Ok(None),    // EOF
         Ok(n) => Ok(Some(n)), // Read n bytes
         Err(e) => Err(e),
+    }
+}
+
+/// Drains a reader until EOF or `DRAIN_GRACE`, keeping whatever was read.
+async fn drain_with_grace<R: AsyncRead + Unpin>(
+    reader_opt: &mut Option<BufReader<R>>,
+    buffer: &mut Vec<u8>,
+    read_buf: &mut Vec<u8>,
+    stream_name: &str,
+) -> Result<(), CommandError> {
+    let drain = drain_reader(reader_opt, buffer, read_buf, stream_name);
+
+    match tokio::time::timeout(DRAIN_GRACE, drain).await {
+        Ok(result) => result,
+        Err(_) => {
+            warn!(
+                "{} still held open by another process, output may be incomplete",
+                stream_name
+            );
+            Ok(())
+        }
     }
 }
 
@@ -341,6 +413,7 @@ async fn run_command_loop(
                 state.exit_status = match result {
                     Ok(status) => {
                         debug!(status = %status, "Process exited naturally");
+                        state.group_guard.disarm();
                         Some(status)
                     },
                     Err(e) => {
@@ -351,7 +424,36 @@ async fn run_command_loop(
                 break; // Process finished naturally
             }
 
-            // 2. Read from stdout (Safer access pattern)
+            // 2. Check for timeout. Must precede the reads: a stream that is
+            // always ready (e.g. `yes`) would otherwise starve the timer.
+            _ = &mut deadline_sleep, if can_check_timeout => {
+                let now = Instant::now();
+                let triggered_deadline = if now >= timeouts.absolute_deadline {
+                    debug!("Absolute deadline exceeded. Triggering timeout.");
+                    timeouts.absolute_deadline
+                } else {
+                    debug!("Activity timeout likely exceeded. Triggering timeout.");
+                    state.current_deadline
+                };
+
+                match handle_timeout_event(&mut state.child, triggered_deadline, timeouts).await {
+                    Ok(Some(status)) => {
+                        debug!("Timeout detected but process already exited.");
+                        state.group_guard.disarm();
+                        state.exit_status = Some(status);
+                        state.timed_out = false; // Not actually killed by us
+                    }
+                    Ok(None) => {
+                        state.timed_out = true; // Timeout occurred, kill attempted/succeeded.
+                    }
+                    Err(e) => {
+                        return Err(e); // Error during kill or subsequent check
+                    }
+                }
+                break; // Exit loop after timeout event
+            }
+
+            // 3. Read from stdout (Safer access pattern)
             read_result = async {
                 if let Some(reader) = state.stdout_reader.as_mut() {
                     if state.exit_status.is_none() {
@@ -379,7 +481,7 @@ async fn run_command_loop(
                 state.stdout_read_buffer.clear(); // Clear after processing
             }
 
-            // 3. Read from stderr (Safer access pattern)
+            // 4. Read from stderr (Safer access pattern)
             read_result = async {
                  if let Some(reader) = state.stderr_reader.as_mut() {
                      if state.exit_status.is_none() {
@@ -406,36 +508,8 @@ async fn run_command_loop(
                 }
                 state.stderr_read_buffer.clear(); // Clear after processing
             }
-
-            
-// 4. Check for timeout
-_ = &mut deadline_sleep, if can_check_timeout => {
-    let now = Instant::now();
-    let triggered_deadline = if now >= timeouts.absolute_deadline {
-        debug!("Absolute deadline exceeded. Triggering timeout.");
-        timeouts.absolute_deadline
-    } else {
-        debug!("Activity timeout likely exceeded. Triggering timeout.");
-        state.current_deadline
-    };
-
-    match handle_timeout_event(&mut state.child, triggered_deadline, timeouts).await {
-        Ok(Some(status)) => {
-            debug!("Timeout detected but process already exited.");
-            state.exit_status = Some(status);
-            state.timed_out = false; // Not actually killed by us
         }
-        Ok(None) => {
-            state.timed_out = true; // Timeout occurred, kill attempted/succeeded.
-        }
-        Err(e) => {
-            return Err(e); // Error during kill or subsequent check
-        }
-    }
-    break; // Exit loop after timeout event
-}
-}
-} // end loop
+    } // end loop
 
     Ok(())
 }
@@ -481,10 +555,10 @@ pub async fn run_command_with_timeout(
     validate_timeouts(minimum_timeout, maximum_timeout, activity_timeout)?;
 
     let start_time = Instant::now();
-    let absolute_deadline = start_time + maximum_timeout;
+    let absolute_deadline = deadline_after(start_time, maximum_timeout);
     let initial_deadline = std::cmp::min(
         absolute_deadline,
-        start_time + std::cmp::max(minimum_timeout, activity_timeout),
+        deadline_after(start_time, std::cmp::max(minimum_timeout, activity_timeout)),
     );
 
     let timeout_config = TimeoutConfig {
@@ -522,20 +596,21 @@ pub async fn run_command_with_timeout(
 
     // Drain remaining output after loop exit (natural exit or timeout break)
     debug!("Command loop finished. Draining remaining output streams.");
-    drain_reader(
-        &mut state.stdout_reader,
-        &mut state.stdout_buffer,
-        &mut state.stdout_read_buffer,
-        "stdout",
-    )
-    .await?;
-    drain_reader(
-        &mut state.stderr_reader,
-        &mut state.stderr_buffer,
-        &mut state.stderr_read_buffer,
-        "stderr",
-    )
-    .await?;
+    // Concurrently, so a stuck stream does not use up the other one's grace.
+    tokio::try_join!(
+        drain_with_grace(
+            &mut state.stdout_reader,
+            &mut state.stdout_buffer,
+            &mut state.stdout_read_buffer,
+            "stdout",
+        ),
+        drain_with_grace(
+            &mut state.stderr_reader,
+            &mut state.stderr_buffer,
+            &mut state.stderr_read_buffer,
+            "stderr",
+        ),
+    )?;
 
     // Post-loop processing: Final wait if killed and status not yet obtained
     let final_exit_status = finalize_exit_status(
@@ -544,6 +619,7 @@ pub async fn run_command_with_timeout(
         state.timed_out,
     )
     .await?;
+    state.group_guard.disarm();
 
     let end_time = Instant::now();
     let duration = end_time.duration_since(start_time);

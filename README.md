@@ -1,8 +1,7 @@
-# command-timeout
+# command_timeout
 
-[![crates.io](https://img.shields.io/crates/v/command-timeout.svg)](https://crates.io/crates/command-timeout) <!-- Replace with actual badge once published -->
-[![docs.rs](https://docs.rs/command-timeout/badge.svg)](https://docs.rs/command-timeout) <!-- Replace with actual badge once published -->
-<!-- Add build status badge if using CI -->
+[![crates.io](https://img.shields.io/crates/v/command_timeout.svg)](https://crates.io/crates/command_timeout)
+[![docs.rs](https://docs.rs/command_timeout/badge.svg)](https://docs.rs/command_timeout)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
 A Rust library providing an async (Tokio) function to run external commands with advanced timeout capabilities. "Advanced" means that the timeout can be extended if the external
@@ -44,24 +43,19 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-command-timeout = "0.1.0" # Replace with the desired version from crates.io
-# Required dependencies if you don't already have them
-tokio = { version = "1", features = ["full"] }
-tracing = "0.1"
-thiserror = "1.0"
-nix = { version = "0.29", features = ["signal", "process"] } # Check latest version
-libc = "0.2"
+command_timeout = "0.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 ## Usage
 
 The main entry point is the run_command_with_timeout async function.
 
-```   
-use command_timeout::{run_command_with_timeout, CommandOutput, CommandError};
+```rust
+use command_timeout::{run_command_with_timeout, CommandError};
+use std::os::unix::process::ExitStatusExt; // For signal()
 use std::process::Command;
 use std::time::Duration;
-use tokio; // Ensure tokio runtime is available
 
 #[tokio::main]
 async fn main() -> Result<(), CommandError> {
