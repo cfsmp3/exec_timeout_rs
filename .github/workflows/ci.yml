@@ -47,7 +47,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.85 # Keep in sync with Cargo.toml
+      - uses: dtolnay/rust-toolchain@1.120 # Keep in sync with Cargo.toml
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --locked
 
